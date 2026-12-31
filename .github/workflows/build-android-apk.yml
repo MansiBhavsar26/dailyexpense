@@ -29,6 +29,37 @@ jobs:
           test -f dist/index.html
           grep -q 'gdbixwuifvqzrelviobf.supabase.co' dist/assets/*.js
           grep -q 'expense_tracker' dist/assets/*.js
+          cat > dist/android-network.js <<'EOF'
+          (() => {
+            if (!window.ExpenseAndroidHttp || typeof window.ExpenseAndroidHttp.request !== 'function') return;
+            const browserFetch = window.fetch.bind(window);
+            window.fetch = async (input, init) => {
+              const request = new Request(input, init);
+              const url = new URL(request.url);
+              if (url.protocol !== 'https:' || url.hostname !== 'gdbixwuifvqzrelviobf.supabase.co') {
+                return browserFetch(input, init);
+              }
+              if (request.signal.aborted) throw new DOMException('Request aborted', 'AbortError');
+              const method = request.method.toUpperCase();
+              const body = method === 'GET' || method === 'HEAD' ? null : await request.text();
+              const reply = JSON.parse(window.ExpenseAndroidHttp.request(JSON.stringify({
+                url: request.url, method, headers: Object.fromEntries(request.headers.entries()), body
+              })));
+              if (reply.error) throw new TypeError(reply.error);
+              const empty = method === 'HEAD' || [204, 205, 304].includes(reply.status);
+              return new Response(empty ? null : reply.body, {
+                status: reply.status, headers: reply.headers || {}
+              });
+            };
+          })();
+          EOF
+          python - <<'PY'
+          from pathlib import Path
+          p = Path('dist/index.html')
+          html = p.read_text()
+          assert '<head>' in html
+          p.write_text(html.replace('<head>', '<head>\n    <script src="/android-network.js"></script>', 1))
+          PY
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
@@ -51,7 +82,7 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
               package="com.dailyexpense.tracker"
-              android:versionCode="2" android:versionName="1.0.1">
+              android:versionCode="3" android:versionName="1.0.2">
               <uses-sdk android:minSdkVersion="23" android:targetSdkVersion="34"/>
               <uses-permission android:name="android.permission.INTERNET"/>
               <application android:label="Daily Expense Tracker"
@@ -97,6 +128,19 @@ jobs:
           import java.io.InputStream;
           import java.io.IOException;
           import java.util.Locale;
+          import java.io.ByteArrayOutputStream;
+          import java.io.OutputStream;
+          import java.net.URL;
+          import java.net.UnknownHostException;
+          import java.net.SocketTimeoutException;
+          import javax.net.ssl.HttpsURLConnection;
+          import javax.net.ssl.SSLException;
+          import java.nio.charset.StandardCharsets;
+          import android.webkit.JavascriptInterface;
+          import org.json.JSONObject;
+          import java.util.Iterator;
+          import java.util.HashMap;
+          import java.util.Map;
           import android.webkit.WebSettings;
           import android.webkit.WebView;
           import android.webkit.WebViewClient;
@@ -120,6 +164,7 @@ jobs:
                   settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
                   settings.setSupportMultipleWindows(false);
                   CookieManager.getInstance().setAcceptCookie(true);
+                  webView.addJavascriptInterface(new ExpenseHttp(), "ExpenseAndroidHttp");
                   webView.setWebChromeClient(new WebChromeClient());
                   webView.setWebViewClient(new WebViewClient() {
                       @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
@@ -145,7 +190,13 @@ jobs:
                               InputStream stream = getAssets().open(assetPath);
                               String encoding = mime.startsWith("text/") || mime.equals("application/javascript")
                                   || mime.equals("application/json") || mime.equals("image/svg+xml") ? "UTF-8" : null;
-                              return new WebResourceResponse(mime, encoding, stream);
+                              Map<String, String> responseHeaders = new HashMap<>();
+                              responseHeaders.put("X-Content-Type-Options", "nosniff");
+                              if (mime.equals("text/html")) {
+                                  responseHeaders.put("Content-Security-Policy",
+                                      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src https://gdbixwuifvqzrelviobf.supabase.co; frame-src 'none'; object-src 'none'; base-uri 'none'");
+                              }
+                              return new WebResourceResponse(mime, encoding, 200, "OK", responseHeaders, stream);
                           } catch (IOException e) {
                               return missing();
                           }
@@ -175,6 +226,82 @@ jobs:
                   }
               }
           
+              // Only requests to this app's Supabase Auth and PostgREST endpoints are permitted.
+              private static final class ExpenseHttp {
+                  private static final String API_HOST = "gdbixwuifvqzrelviobf.supabase.co";
+                  @JavascriptInterface public String request(String input) {
+                      HttpsURLConnection connection = null;
+                      try {
+                          JSONObject payload = new JSONObject(input);
+                          URL url = new URL(payload.getString("url"));
+                          String path = url.getPath();
+                          String method = payload.getString("method").toUpperCase(Locale.ROOT);
+                          if (!"https".equals(url.getProtocol()) || !API_HOST.equalsIgnoreCase(url.getHost())
+                              || (url.getPort() != -1 && url.getPort() != 443) || url.getUserInfo() != null
+                              || !(path.startsWith("/auth/v1/") || path.startsWith("/rest/v1/"))
+                              || path.contains("..") || !method.matches("GET|HEAD|POST|PUT|PATCH|DELETE")) {
+                              return fail("Request blocked by the app's network policy.");
+                          }
+                          connection = (HttpsURLConnection) url.openConnection();
+                          connection.setConnectTimeout(15000);
+                          connection.setReadTimeout(20000);
+                          connection.setInstanceFollowRedirects(false);
+                          connection.setRequestMethod(method);
+                          JSONObject headers = payload.optJSONObject("headers");
+                          if (headers != null) {
+                              Iterator<String> keys = headers.keys();
+                              while (keys.hasNext()) {
+                                  String k = keys.next();
+                                  String n = k.toLowerCase(Locale.ROOT);
+                                  if (n.matches("apikey|authorization|content-type|accept|accept-profile|content-profile|prefer|range|range-unit|x-client-info|x-supabase-api-version")) {
+                                      connection.setRequestProperty(k, headers.getString(k));
+                                  }
+                              }
+                          }
+                          if (!payload.isNull("body") && !method.equals("GET") && !method.equals("HEAD")) {
+                              byte[] body = payload.getString("body").getBytes(StandardCharsets.UTF_8);
+                              connection.setDoOutput(true);
+                              connection.setFixedLengthStreamingMode(body.length);
+                              try (OutputStream out = connection.getOutputStream()) { out.write(body); }
+                          }
+                          int status = connection.getResponseCode();
+                          InputStream stream = status >= 400 ? connection.getErrorStream() : connection.getInputStream();
+                          String body = "";
+                          if (stream != null) {
+                              try (InputStream in = stream; ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                                  byte[] buffer = new byte[8192];
+                                  int n;
+                                  while ((n = in.read(buffer)) != -1) {
+                                      if (out.size() + n > 8 * 1024 * 1024) return fail("Server response exceeded the app's safe limit.");
+                                      out.write(buffer, 0, n);
+                                  }
+                                  body = new String(out.toByteArray(), StandardCharsets.UTF_8);
+                              }
+                          }
+                          JSONObject responseHeaders = new JSONObject();
+                          for (String header : new String[]{"Content-Type", "Content-Range", "X-Total-Count", "Link", "X-Supabase-Api-Version"}) {
+                              String value = connection.getHeaderField(header);
+                              if (value != null) responseHeaders.put(header, value);
+                          }
+                          return new JSONObject().put("status", status).put("headers", responseHeaders).put("body", body).toString();
+                      } catch (UnknownHostException e) {
+                          return fail("Cannot resolve the Supabase server. Check mobile internet or Private DNS settings.");
+                      } catch (SocketTimeoutException e) {
+                          return fail("Connection to Supabase timed out. Try another network.");
+                      } catch (SSLException e) {
+                          return fail("Secure connection to Supabase failed. Check your device date, time, and Android updates.");
+                      } catch (Exception e) {
+                          return fail("Could not contact Supabase (" + e.getClass().getSimpleName() + "). Check your internet connection.");
+                      } finally {
+                          if (connection != null) connection.disconnect();
+                      }
+                  }
+                  private static String fail(String message) {
+                      try { return new JSONObject().put("error", message).toString(); }
+                      catch (Exception ignored) { return "{\"error\":\"Network request failed\"}"; }
+                  }
+              }
+
               @Override protected void onSaveInstanceState(Bundle state) {
                   super.onSaveInstanceState(state);
                   webView.saveState(state);
@@ -210,14 +337,14 @@ jobs:
           zip -j app/unsigned.apk app/dex/classes.dex
           "$tools/zipalign" -f -p 4 app/unsigned.apk app/aligned.apk
           keytool -genkeypair -keystore "$RUNNER_TEMP/dailyexpense-test.jks" -storepass android -keypass android -alias dailyexpense -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Daily Expense Tracker Test"
-          "$tools/apksigner" sign --ks "$RUNNER_TEMP/dailyexpense-test.jks" --ks-pass pass:android --key-pass pass:android --ks-key-alias dailyexpense --out output/Daily-Expense-Tracker-1.0.1.apk app/aligned.apk
-          "$tools/apksigner" verify --verbose output/Daily-Expense-Tracker-1.0.1.apk
-          "$tools/aapt2" dump badging output/Daily-Expense-Tracker-1.0.1.apk
-          sha256sum output/Daily-Expense-Tracker-1.0.1.apk
+          "$tools/apksigner" sign --ks "$RUNNER_TEMP/dailyexpense-test.jks" --ks-pass pass:android --key-pass pass:android --ks-key-alias dailyexpense --out output/Daily-Expense-Tracker-1.0.2.apk app/aligned.apk
+          "$tools/apksigner" verify --verbose output/Daily-Expense-Tracker-1.0.2.apk
+          "$tools/aapt2" dump badging output/Daily-Expense-Tracker-1.0.2.apk
+          sha256sum output/Daily-Expense-Tracker-1.0.2.apk
       - name: Upload verified APK
         uses: actions/upload-artifact@v4
         with:
-          name: Daily-Expense-Tracker-1.0.1-APK
-          path: output/Daily-Expense-Tracker-1.0.1.apk
+          name: Daily-Expense-Tracker-1.0.2-APK
+          path: output/Daily-Expense-Tracker-1.0.2.apk
           if-no-files-found: error
           retention-days: 30
